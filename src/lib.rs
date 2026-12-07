@@ -1,240 +1,621 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-incremental-backup: incremental backup component model.
+//! SigmaOS-incremental-backup: manifest-driven incremental snapshots.
 //!
-//! Real implementation: backups, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Store layout:
+//! ```text
+//! <store>/snapshots/<ts>/
+//!     files/<relpath>     — only NEW/CHANGED file payloads
+//!     MANIFEST.tsv        — every file: relpath \t size \t mtime \t origin-snap
+//! <store>/latest         — name of newest snapshot
+//! ```
+//!
+//! Unchanged files are not copied — the manifest points at the ancestor
+//! snapshot that holds their data, so each snapshot only stores deltas.
+//! Change detection uses size+mtime (rsync-style quick check).
+//!
+//! Env overrides: `SIGMAOS_INC_NOW` (timestamp), `SIGMAOS_INC_STORE`.
 
-use std::collections::BTreeMap;
-use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 
+/// Default store dir (env-overridable).
+pub fn default_store() -> PathBuf {
+    std::env::var("SIGMAOS_INC_STORE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::env::var("HOME")
+                .map(|h| PathBuf::from(h).join(".local/share/sigmaos/incremental-backup"))
+                .unwrap_or_else(|_| PathBuf::from("/tmp/sigmaos-inc-backup"))
+        })
+}
+
+/// `snapshots` subdir of a store.
+pub fn snapshots_dir(store: &Path) -> PathBuf {
+    store.join("snapshots")
+}
+
+/// `latest` pointer file.
+pub fn latest_path(store: &Path) -> PathBuf {
+    store.join("latest")
+}
+
+// ---------- timestamp ----------
+
+/// Snapshot timestamp `YYYYMMDD-HHMMSS` (env-overridable).
+pub fn timestamp() -> String {
+    if let Ok(t) = std::env::var("SIGMAOS_INC_NOW") {
+        return t;
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    civil(secs)
+}
+
+fn civil(secs: u64) -> String {
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days as i64 + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if mo <= 2 { y + 1 } else { y };
+    format!("{yr:04}{mo:02}{d:02}-{h:02}{m:02}{s:02}")
+}
+
+// ---------- filesystem scan ----------
+
+/// One scanned file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Backup {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+pub struct FileEntry {
+    /// Path relative to the source root, `/`-separated.
+    pub relpath: String,
+    /// Size in bytes.
+    pub size: u64,
+    /// mtime as `secs.nanos` since epoch.
+    pub mtime: String,
 }
 
+fn mtime_string(md: &fs::Metadata) -> String {
+    match md.modified() {
+        Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => format!("{}.{:09}", d.as_secs(), d.subsec_nanos()),
+            Err(_) => "0.000000000".to_string(),
+        },
+        Err(_) => "0.000000000".to_string(),
+    }
+}
+
+/// Recursively scan `src` for regular files. `excludes` are substring
+/// matches against the relative path (e.g. `.git`, `node_modules`).
+pub fn scan(src: &Path, excludes: &[String]) -> io::Result<Vec<FileEntry>> {
+    let mut out = Vec::new();
+    let mut stack = vec![src.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in fs::read_dir(&dir)?.flatten() {
+            let p = e.path();
+            let ft = match e.file_type() {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            if ft.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if !ft.is_file() {
+                continue; // skip symlinks/devices
+            }
+            let rel = match p.strip_prefix(src) {
+                Ok(r) => r.to_string_lossy().replace('\\', "/"),
+                Err(_) => continue,
+            };
+            if excludes.iter().any(|ex| rel.contains(ex.as_str())) {
+                continue;
+            }
+            let md = match fs::metadata(&p) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            out.push(FileEntry {
+                relpath: rel,
+                size: md.len(),
+                mtime: mtime_string(&md),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.relpath.cmp(&b.relpath));
+    Ok(out)
+}
+
+// ---------- manifest ----------
+
+/// A manifest row: file + which snapshot holds its data.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+pub struct ManifestRow {
+    /// Relative path.
+    pub relpath: String,
+    /// File size.
+    pub size: u64,
+    /// mtime string.
+    pub mtime: String,
+    /// Snapshot dir name containing the payload (`-` never used).
+    pub origin: String,
 }
 
-#[derive(Debug)]
-pub enum IncrementalBackupError {
-    EmptyBackupName,
-    DuplicateBackup(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
+/// Parse MANIFEST.tsv (`relpath \t size \t mtime \t origin`).
+pub fn parse_manifest(text: &str) -> Vec<ManifestRow> {
+    text.lines()
+        .filter_map(|l| {
+            let mut it = l.split('\t');
+            let relpath = it.next()?.to_string();
+            let size = it.next()?.parse().ok()?;
+            let mtime = it.next()?.to_string();
+            let origin = it.next().unwrap_or("").to_string();
+            Some(ManifestRow {
+                relpath,
+                size,
+                mtime,
+                origin,
+            })
+        })
+        .collect()
 }
 
-impl fmt::Display for IncrementalBackupError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyBackupName => write!(f, "backup name must not be empty"),
-            Self::DuplicateBackup(id) => write!(f, "duplicate backup {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
+/// Render manifest rows to TSV.
+pub fn render_manifest(rows: &[ManifestRow]) -> String {
+    let mut s = String::new();
+    for r in rows {
+        s.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            r.relpath, r.size, r.mtime, r.origin
+        ));
     }
+    s
 }
 
-impl std::error::Error for IncrementalBackupError {}
-
-pub struct IncrementalBackup {
-    pub name: String,
-    backups: BTreeMap<String, Backup>,
-    events: BTreeMap<String, Event>,
+/// Path to a snapshot's manifest.
+pub fn manifest_path(store: &Path, snap: &str) -> PathBuf {
+    snapshots_dir(store).join(snap).join("MANIFEST.tsv")
 }
 
-impl IncrementalBackup {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            backups: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
-    }
+/// Path to a snapshot's payload dir.
+pub fn payload_dir(store: &Path, snap: &str) -> PathBuf {
+    snapshots_dir(store).join(snap).join("files")
+}
 
-    pub fn add_backup(&mut self, item: Backup) -> Result<(), IncrementalBackupError> {
-        if item.name.trim().is_empty() {
-            return Err(IncrementalBackupError::EmptyBackupName);
-        }
-        let id = item.id.clone();
-        if self.backups.contains_key(&id) {
-            return Err(IncrementalBackupError::DuplicateBackup(id.clone()));
-        }
-        self.backups.insert(id, item);
-        Ok(())
-    }
+/// Load a snapshot manifest.
+pub fn load_manifest(store: &Path, snap: &str) -> io::Result<Vec<ManifestRow>> {
+    Ok(parse_manifest(&fs::read_to_string(manifest_path(
+        store, snap,
+    ))?))
+}
 
-    pub fn backup_count(&self) -> usize {
-        self.backups.len()
-    }
+// ---------- snapshot management ----------
 
-    pub fn get_backup(&self, id: &str) -> Option<&Backup> {
-        self.backups.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), IncrementalBackupError> {
-        if event.subject.trim().is_empty() {
-            return Err(IncrementalBackupError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn backups(&self) -> impl Iterator<Item = &Backup> {
-        self.backups.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.backups.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, IncrementalBackupError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(IncrementalBackupError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || IncrementalBackupError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_backup(Backup {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+/// List snapshot names sorted lexically (= chronologically).
+pub fn list_snapshots(store: &Path) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    match fs::read_dir(snapshots_dir(store)) {
+        Ok(entries) => {
+            for e in entries.flatten() {
+                if e.path().join("MANIFEST.tsv").exists() {
+                    if let Some(n) = e.file_name().to_str() {
+                        names.push(n.to_string());
+                    }
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
             }
         }
-        Ok(store)
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
+    names.sort();
+    Ok(names)
+}
+
+/// Name of the newest snapshot, if any.
+pub fn latest_snapshot(store: &Path) -> io::Result<Option<String>> {
+    let snaps = list_snapshots(store)?;
+    Ok(snaps.last().cloned())
+}
+
+/// Copy `src_file` into the snapshot payload at `relpath`.
+fn store_payload(store: &Path, snap: &str, src_root: &Path, relpath: &str) -> io::Result<()> {
+    let src = src_root.join(relpath);
+    let dst = payload_dir(store, snap).join(relpath);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(&src, &dst)?;
+    Ok(())
+}
+
+/// Reject relpaths that escape the tree.
+fn safe_relpath(rel: &str) -> bool {
+    !rel.is_empty() && !rel.starts_with('/') && !rel.split('/').any(|c| c == ".." || c.is_empty())
+}
+
+/// Run an incremental backup of `src` into `store`.
+///
+/// First run = full snapshot (all files stored). Later runs store only
+/// new/changed files; the manifest carries forward origin refs.
+/// Returns the new snapshot name.
+pub fn run_backup(src: &Path, store: &Path, excludes: &[String]) -> io::Result<String> {
+    let entries = scan(src, excludes)?;
+    let prev = latest_snapshot(store)?;
+    let prev_rows: Vec<ManifestRow> = match &prev {
+        Some(name) => load_manifest(store, name)?,
+        None => Vec::new(),
+    };
+    // index prev by relpath
+    let prev_map: std::collections::HashMap<&str, &ManifestRow> =
+        prev_rows.iter().map(|r| (r.relpath.as_str(), r)).collect();
+
+    let snap = timestamp();
+    let snap_dir = snapshots_dir(store).join(&snap);
+    if snap_dir.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("snapshot {snap} already exists"),
+        ));
+    }
+    fs::create_dir_all(payload_dir(store, &snap))?;
+
+    let mut rows = Vec::with_capacity(entries.len());
+    let mut stored = 0usize;
+    for e in &entries {
+        let unchanged = prev_map
+            .get(e.relpath.as_str())
+            .is_some_and(|p| p.size == e.size && p.mtime == e.mtime);
+        if unchanged {
+            let p = prev_map[e.relpath.as_str()];
+            rows.push(ManifestRow {
+                relpath: e.relpath.clone(),
+                size: e.size,
+                mtime: e.mtime.clone(),
+                origin: p.origin.clone(),
+            });
+        } else {
+            store_payload(store, &snap, src, &e.relpath)?;
+            stored += 1;
+            rows.push(ManifestRow {
+                relpath: e.relpath.clone(),
+                size: e.size,
+                mtime: e.mtime.clone(),
+                origin: snap.clone(),
+            });
+        }
+    }
+    fs::write(manifest_path(store, &snap), render_manifest(&rows))?;
+    fs::write(latest_path(store), format!("{snap}\n"))?;
+    eprintln!(
+        "snapshot {snap}: {} files, {} stored, {} unchanged",
+        entries.len(),
+        stored,
+        entries.len() - stored
+    );
+    Ok(snap)
+}
+
+/// Resolve where a file's payload lives for a given snapshot.
+pub fn payload_path(store: &Path, snap: &str, relpath: &str) -> Option<PathBuf> {
+    if !safe_relpath(relpath) {
+        return None;
+    }
+    // walk the snapshot chain backwards via manifests
+    let mut cur = snap.to_string();
+    for _ in 0..1024 {
+        let rows = load_manifest(store, &cur).ok()?;
+        let row = rows.iter().find(|r| r.relpath == relpath)?;
+        let candidate = payload_dir(store, &row.origin).join(relpath);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+        // origin may itself reference an older snap? No — origin is the
+        // snap that stored the bytes; if missing, keep walking is wrong.
+        // Fall through: try older snapshots only if origin == cur failed.
+        if row.origin == cur {
+            return None;
+        }
+        cur = row.origin.clone();
+    }
+    None
+}
+
+/// Restore snapshot `snap` into `dest`.
+pub fn restore(store: &Path, snap: &str, dest: &Path) -> io::Result<usize> {
+    let rows = load_manifest(store, snap)?;
+    fs::create_dir_all(dest)?;
+    let mut n = 0;
+    for r in &rows {
+        let Some(payload) = payload_path(store, snap, &r.relpath) else {
+            return Err(io::Error::other(format!(
+                "missing payload for {}",
+                r.relpath
+            )));
+        };
+        let out = dest.join(&r.relpath);
+        if let Some(parent) = out.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&payload, &out)?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Verify a snapshot: every manifest row resolves to an existing payload
+/// of the right size.
+pub fn verify(store: &Path, snap: &str) -> io::Result<(usize, usize)> {
+    let rows = load_manifest(store, snap)?;
+    let mut ok = 0;
+    let mut bad = 0;
+    for r in &rows {
+        match payload_path(store, snap, &r.relpath) {
+            Some(p) if fs::metadata(&p).map(|m| m.len() == r.size).unwrap_or(false) => ok += 1,
+            _ => bad += 1,
+        }
+    }
+    Ok((ok, bad))
+}
+
+/// Delete a snapshot and any payloads no other snapshot references.
+/// Returns bytes freed estimate (not exact for shared refs — we only
+/// delete payloads unique to this snap).
+pub fn prune(store: &Path, snap: &str) -> io::Result<usize> {
+    let snaps = list_snapshots(store)?;
+    if !snaps.iter().any(|s| s == snap) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "snapshot not found",
+        ));
+    }
+    // collect relpaths+origins referenced by OTHER snapshots
+    let mut still_used: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    for other in &snaps {
+        if other == snap {
+            continue;
+        }
+        if let Ok(rows) = load_manifest(store, other) {
+            for r in rows {
+                still_used.insert((r.relpath.clone(), r.origin.clone()));
+            }
+        }
+    }
+    let rows = load_manifest(store, snap)?;
+    let mut freed = 0usize;
+    for r in &rows {
+        if still_used.contains(&(r.relpath.clone(), r.origin.clone())) {
+            continue;
+        }
+        let p = payload_dir(store, &r.origin).join(&r.relpath);
+        if p.exists() {
+            freed += fs::metadata(&p).map(|m| m.len() as usize).unwrap_or(0);
+            let _ = fs::remove_file(&p);
+        }
+    }
+    // remove manifest + empty dirs of this snap
+    let snap_dir = snapshots_dir(store).join(snap);
+    let _ = fs::remove_file(manifest_path(store, snap));
+    // remove now-empty payload dirs bottom-up
+    fn clean_empty(dir: &Path) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    clean_empty(&p);
+                }
+            }
+        }
+        let _ = fs::remove_dir(dir);
+    }
+    clean_empty(&snap_dir.join("files"));
+    let _ = fs::remove_dir(&snap_dir);
+    // fix latest pointer if it pointed at pruned snap
+    if fs::read_to_string(latest_path(store))
+        .map(|s| s.trim() == snap)
+        .unwrap_or(false)
+    {
+        if let Some(newest) = list_snapshots(store)?.last().cloned() {
+            fs::write(latest_path(store), format!("{newest}\n"))?;
+        } else {
+            let _ = fs::remove_file(latest_path(store));
+        }
+    }
+    Ok(freed)
+}
+
+/// Info about a snapshot.
+#[derive(Debug)]
+pub struct SnapInfo {
+    /// Snapshot name.
+    pub name: String,
+    /// File count in manifest.
+    pub files: usize,
+    /// Payload bytes stored in this snapshot dir.
+    pub payload_bytes: u64,
+}
+
+/// Summarize a snapshot.
+pub fn info(store: &Path, snap: &str) -> io::Result<SnapInfo> {
+    let rows = load_manifest(store, snap)?;
+    let mut bytes = 0u64;
+    let dir = payload_dir(store, snap);
+    let mut stack = vec![dir.clone()];
+    while let Some(d) = stack.pop() {
+        if let Ok(entries) = fs::read_dir(&d) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Ok(md) = fs::metadata(&p) {
+                    bytes += md.len();
+                }
+            }
+        }
+    }
+    Ok(SnapInfo {
+        name: snap.to_string(),
+        files: rows.len(),
+        payload_bytes: bytes,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use std::time::Duration;
 
-    fn sample_backup(id: &str, name: &str) -> Backup {
-        Backup {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    /// Serializes tests mutating SIGMAOS_INC_NOW.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("sigmaos-inc-test-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
     }
 
     #[test]
-    fn test_create() {
-        let m = IncrementalBackup::new("IncrementalBackup");
-        assert_eq!(m.name, "IncrementalBackup");
-        assert_eq!(m.backup_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn manifest_roundtrip() {
+        let rows = vec![
+            ManifestRow {
+                relpath: "a/b.txt".into(),
+                size: 3,
+                mtime: "1.0".into(),
+                origin: "s1".into(),
+            },
+            ManifestRow {
+                relpath: "c.txt".into(),
+                size: 0,
+                mtime: "2.5".into(),
+                origin: "s2".into(),
+            },
+        ];
+        let text = render_manifest(&rows);
+        assert_eq!(parse_manifest(&text), rows);
     }
 
     #[test]
-    fn test_add_backup() {
-        let mut m = IncrementalBackup::new("IncrementalBackup");
-        m.add_backup(sample_backup("a1", "Alpha")).unwrap();
-        assert_eq!(m.backup_count(), 1);
-        assert!(m.get_backup("a1").is_some());
+    fn safe_relpath_rejects_traversal() {
+        assert!(safe_relpath("a/b/c.txt"));
+        assert!(!safe_relpath("../x"));
+        assert!(!safe_relpath("a/../b"));
+        assert!(!safe_relpath("/abs"));
+        assert!(!safe_relpath("a//b"));
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = IncrementalBackup::new("IncrementalBackup");
-        assert!(m.add_backup(sample_backup("x", "   ")).is_err());
+    fn incremental_e2e() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let root = tmpdir("e2e");
+        let src = root.join("src");
+        let store = root.join("store");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("a.txt"), "one").unwrap();
+        fs::write(src.join("sub/b.txt"), "two").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        std::env::set_var("SIGMAOS_INC_NOW", "20240101-000000");
+        let s1 = run_backup(&src, &store, &[]).unwrap();
+        assert_eq!(s1, "20240101-000000");
+
+        // modify one file, add another, delete one
+        std::thread::sleep(Duration::from_millis(1100)); // mtime granularity
+        fs::write(src.join("a.txt"), "one-changed").unwrap();
+        fs::write(src.join("c.txt"), "three").unwrap();
+        fs::remove_file(src.join("sub/b.txt")).unwrap();
+
+        std::env::set_var("SIGMAOS_INC_NOW", "20240101-010000");
+        let s2 = run_backup(&src, &store, &[]).unwrap();
+        assert_eq!(s2, "20240101-010000");
+
+        // s2 stored only a.txt + c.txt
+        let info2 = info(&store, &s2).unwrap();
+        assert_eq!(info2.files, 2);
+
+        // restore s2 → full logical view
+        let out = root.join("out");
+        let n = restore(&store, &s2, &out).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(
+            fs::read_to_string(out.join("a.txt")).unwrap(),
+            "one-changed"
+        );
+        assert_eq!(fs::read_to_string(out.join("c.txt")).unwrap(), "three");
+        assert!(!out.join("sub/b.txt").exists());
+
+        // restore s1 still works (point-in-time)
+        let out1 = root.join("out1");
+        restore(&store, &s1, &out1).unwrap();
+        assert_eq!(fs::read_to_string(out1.join("a.txt")).unwrap(), "one");
+        assert_eq!(fs::read_to_string(out1.join("sub/b.txt")).unwrap(), "two");
+
+        // verify both
+        let (ok, bad) = verify(&store, &s2).unwrap();
+        assert_eq!((ok, bad), (2, 0));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn test_duplicate_rejected() {
-        let mut m = IncrementalBackup::new("IncrementalBackup");
-        m.add_backup(sample_backup("x", "One")).unwrap();
-        assert!(m.add_backup(sample_backup("x", "Two")).is_err());
+    fn unchanged_files_reuse_origin() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let root = tmpdir("reuse");
+        let src = root.join("src");
+        let store = root.join("store");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("keep.txt"), "stable").unwrap();
+        std::env::set_var("SIGMAOS_INC_NOW", "20240101-000000");
+        run_backup(&src, &store, &[]).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        fs::write(src.join("new.txt"), "new").unwrap();
+        std::env::set_var("SIGMAOS_INC_NOW", "20240101-010000");
+        let s2 = run_backup(&src, &store, &[]).unwrap();
+        let rows = load_manifest(&store, &s2).unwrap();
+        let keep = rows.iter().find(|r| r.relpath == "keep.txt").unwrap();
+        assert_eq!(keep.origin, "20240101-000000"); // points at s1
+        let new = rows.iter().find(|r| r.relpath == "new.txt").unwrap();
+        assert_eq!(new.origin, s2);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn test_event_validation() {
-        let mut m = IncrementalBackup::new("IncrementalBackup");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn prune_frees_unique_payloads() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let root = tmpdir("prune");
+        let src = root.join("src");
+        let store = root.join("store");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), "aaa").unwrap();
+        std::env::set_var("SIGMAOS_INC_NOW", "20240101-000000");
+        let s1 = run_backup(&src, &store, &[]).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        fs::write(src.join("a.txt"), "bbbb").unwrap(); // bigger payload
+        std::env::set_var("SIGMAOS_INC_NOW", "20240101-010000");
+        let s2 = run_backup(&src, &store, &[]).unwrap();
+
+        // prune s2 → its unique payload freed; s1 still restores a.txt
+        let freed = prune(&store, &s2).unwrap();
+        assert!(freed >= 4);
+        assert!(!snapshots_dir(&store).join(&s2).exists());
+        let out = root.join("out");
+        restore(&store, &s1, &out).unwrap();
+        assert_eq!(fs::read_to_string(out.join("a.txt")).unwrap(), "aaa");
+        assert_eq!(
+            latest_snapshot(&store).unwrap().as_deref(),
+            Some(s1.as_str())
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

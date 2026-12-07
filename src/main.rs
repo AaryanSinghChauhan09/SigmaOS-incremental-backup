@@ -1,164 +1,155 @@
-//! SigmaOS-incremental-backup — CLI over the persistent backup store.
+//! SigmaOS-incremental-backup — CLI over manifest-driven snapshots.
 //!
 //! Commands:
-//!   backup add <id> <name> [kind] [detail]
-//!   backup list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   run <src> [store] [--exclude PAT]...   incremental backup
+//!   list [store]                           list snapshots
+//!   info <store> <snap>                    snapshot summary
+//!   restore <store> <snap> <dest>          restore snapshot
+//!   verify <store> <snap>                  verify payloads
+//!   prune <store> <snap>                   delete snapshot + unique payloads
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_INCREMENTAL_BACKUP_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/incremental-backup.db`.
+//! `store` defaults to $SIGMAOS_INC_STORE or
+//! ~/.local/share/sigmaos/incremental-backup.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use incremental_backup::{Backup, Event, IncrementalBackup};
+use incremental_backup::{
+    default_store, info, list_snapshots, load_manifest, prune, restore, run_backup, verify,
+};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-incremental-backup: {msg}");
-    ExitCode::FAILURE
+    eprintln!("sigmaos-inc-backup: {msg}");
+    ExitCode::from(1)
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-incremental-backup [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 backup add <id> <name> [kind] [detail]\n\
-         \x20 backup list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
+fn usage() -> ExitCode {
+    eprintln!("usage: sigmaos-inc-backup <run|list|info|restore|verify|prune> ...");
+    ExitCode::from(2)
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_INCREMENTAL_BACKUP_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/incremental-backup.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/incremental-backup.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("incremental-backup.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn store_arg(arg: Option<&String>) -> PathBuf {
+    arg.map(PathBuf::from).unwrap_or_else(default_store)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
-    }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let Some(cmd) = args.first() else {
+        return usage();
     };
-    let mut store = match IncrementalBackup::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "backup" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_backup(Backup {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match cmd.as_str() {
+        "run" => {
+            let Some(src) = args.get(1) else {
+                return usage();
+            };
+            // store is args[2] unless it starts with --
+            let store = if args.get(2).is_some_and(|s| !s.starts_with("--")) {
+                PathBuf::from(&args[2])
+            } else {
+                default_store()
+            };
+            let excludes: Vec<String> = args
+                .iter()
+                .skip(2)
+                .filter_map(|a| a.strip_prefix("--exclude="))
+                .map(|s| s.to_string())
+                .chain(
+                    args.windows(2)
+                        .filter(|w| w[0] == "--exclude")
+                        .filter_map(|w| w.get(1).cloned()),
+                )
+                .collect();
+            match run_backup(Path::new(src), &store, &excludes) {
+                Ok(snap) => {
+                    println!("{snap}");
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(format!("backup failed: {e}")),
             }
-            Some("list") => {
-                for it in store.backups() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+        }
+        "list" => {
+            let store = store_arg(args.get(1));
+            match list_snapshots(&store) {
+                Ok(snaps) => {
+                    for s in snaps {
+                        println!("{s}");
+                    }
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(format!("cannot list: {e}")),
             }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        }
+        "info" => {
+            let (Some(store), Some(snap)) = (args.get(1), args.get(2)) else {
+                return usage();
+            };
+            match info(Path::new(store), snap) {
+                Ok(i) => {
+                    println!(
+                        "{}: {} files, {} payload bytes",
+                        i.name, i.files, i.payload_bytes
+                    );
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(format!("info failed: {e}")),
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
+        }
+        "restore" => {
+            let (Some(store), Some(snap), Some(dest)) = (args.get(1), args.get(2), args.get(3))
+            else {
+                return usage();
+            };
+            match restore(Path::new(store), snap, Path::new(dest)) {
+                Ok(n) => {
+                    println!("restored {n} files -> {dest}");
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(format!("restore failed: {e}")),
             }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("backups: {}", store.backup_count());
-            println!("events: {}", store.event_count());
+        }
+        "verify" => {
+            let (Some(store), Some(snap)) = (args.get(1), args.get(2)) else {
+                return usage();
+            };
+            match verify(Path::new(store), snap) {
+                Ok((ok, bad)) => {
+                    println!("{ok} ok, {bad} missing/corrupt");
+                    if bad == 0 {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => fail(format!("verify failed: {e}")),
+            }
+        }
+        "prune" => {
+            let (Some(store), Some(snap)) = (args.get(1), args.get(2)) else {
+                return usage();
+            };
+            match prune(Path::new(store), snap) {
+                Ok(freed) => {
+                    println!("pruned {snap}, ~{freed} bytes freed");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(format!("prune failed: {e}")),
+            }
+        }
+        "manifest" => {
+            // debug: dump a snapshot manifest
+            let (Some(store), Some(snap)) = (args.get(1), args.get(2)) else {
+                return usage();
+            };
+            match load_manifest(Path::new(store), snap) {
+                Ok(rows) => {
+                    for r in rows {
+                        println!("{}\t{}\t{}\t{}", r.relpath, r.size, r.mtime, r.origin);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(format!("cannot load manifest: {e}")),
+            }
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }
