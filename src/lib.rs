@@ -517,7 +517,7 @@ mod tests {
 
     #[test]
     fn incremental_e2e() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = tmpdir("e2e");
         let src = root.join("src");
         let store = root.join("store");
@@ -570,7 +570,7 @@ mod tests {
 
     #[test]
     fn unchanged_files_reuse_origin() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = tmpdir("reuse");
         let src = root.join("src");
         let store = root.join("store");
@@ -592,7 +592,7 @@ mod tests {
 
     #[test]
     fn prune_frees_unique_payloads() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = tmpdir("prune");
         let src = root.join("src");
         let store = root.join("store");
