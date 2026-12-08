@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-incremental-backup — CLI over manifest-driven snapshots.
 //!
 //! Commands:
