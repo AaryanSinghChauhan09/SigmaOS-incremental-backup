@@ -1,6 +1,6 @@
 ---
 name: sigmaos-incremental-backup-maintenance
-description: Maintain SigmaOS-incremental-backup (system): Incremental Backup
+description: "Maintain SigmaOS-incremental-backup (system): Incremental Backup"
 ---
 
 # SigmaOS-incremental-backup Maintenance & Parity Skill
