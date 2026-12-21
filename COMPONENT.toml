@@ -7,7 +7,7 @@ description = "Incremental Backup"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-incremental-backup"]
 depends_on = []
 
 [maturity]
