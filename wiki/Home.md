@@ -1,10 +1,10 @@
 # SigmaOS-incremental-backup
 
-Incremental Backup
+Manifest-driven incremental snapshots.
 
 ## Overview
 
-`SigmaOS-incremental-backup` — Incremental Backup. It follows the fleet-wide
+`SigmaOS-incremental-backup` — Manifest-driven incremental snapshots.. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 

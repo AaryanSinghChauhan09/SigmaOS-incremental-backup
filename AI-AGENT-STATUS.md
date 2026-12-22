@@ -7,7 +7,7 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 ## Current working status
 
 - **Component:** SigmaOS-incremental-backup
-- **Description:** Incremental Backup
+- **Description:** Manifest-driven incremental snapshots.
 - **Implementation:** Rust — 3 source file(s), ~788 LOC + 1 shell script(s), ~77 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 3

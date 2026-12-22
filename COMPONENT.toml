@@ -3,7 +3,7 @@ name = "SigmaOS-incremental-backup"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "Incremental Backup"
+description = "Manifest-driven incremental snapshots."
 upstream = []
 
 [contract]

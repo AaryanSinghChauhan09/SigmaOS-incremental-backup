@@ -1,6 +1,6 @@
 # SigmaOS-incremental-backup Component Wiki
 
-Incremental Backup
+Manifest-driven incremental snapshots.
 
 ## Component contract
 

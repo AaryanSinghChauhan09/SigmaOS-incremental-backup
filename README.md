@@ -1,6 +1,6 @@
 # SigmaOS-incremental-backup
 
-- **Description:** Incremental Backup
+- **Description:** Manifest-driven incremental snapshots.
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~778 non-empty LOC
 - **Tests:** `tests/` present

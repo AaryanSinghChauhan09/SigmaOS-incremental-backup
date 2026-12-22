@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** Incremental Backup
+- **Description:** Manifest-driven incremental snapshots.
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-incremental-backup` · Version `0.1.0` · Kind `backup` · Category `Backup`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
