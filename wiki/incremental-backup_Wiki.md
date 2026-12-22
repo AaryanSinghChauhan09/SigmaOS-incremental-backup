@@ -4,7 +4,7 @@ Incremental Backup
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-incremental-backup`
 - **Maturity:** Implemented
 - **Language:** rust
 
